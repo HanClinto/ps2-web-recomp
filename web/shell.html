@@ -126,7 +126,7 @@
   <button id="report" type="button" hidden title="Copy what the game printed when it stopped, to paste into an issue">Copy report</button>
   <button id="invite" class="host-only" type="button" disabled title="Make a room and copy a link that lets a friend watch and play as player 2">Invite</button>
   <button id="menu-toggle" type="button" aria-expanded="false" aria-controls="menu">Menu ▴</button>
-  <button id="fullscreen" type="button" title="Fullscreen (F or double click)">Fullscreen</button></div>
+  <button id="fullscreen" type="button" title="Fullscreen (double-click the game)">Fullscreen</button></div>
 <div id="menu" hidden>
   <select id="scale" class="host-only" aria-label="Resolution" title="Internal resolution, the page reloads to apply it">
     <option value="1">640×512</option>
@@ -140,6 +140,13 @@
   <select id="pad" aria-label="Player 1 gamepad" title="Gamepad for player 1, the next connected one is player 2 (press a button on a pad if it is missing)">
     <option value="">Pad: auto</option>
   </select>
+  <label>Keyboard
+    <select id="keyboard-layout">
+      <option value="pcsx2">PCSX2 (WASD)</option>
+      <option value="legacy">Classic (IJKL)</option>
+    </select>
+  </label>
+  <span id="keyboard-help"></span>
   <button id="save-state" class="host-only" type="button" disabled title="Save the game to this device">Save state</button>
   <button id="load-state" class="host-only" type="button" disabled title="Load the quick save from this device">Load state</button>
   <button id="export-state" class="host-only" type="button" title="Download the quick save as a .state file">Export state</button>
@@ -570,11 +577,6 @@ document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 fullscreenButton.addEventListener('click', toggleFullscreen);
 document.getElementById('exit-fullscreen').addEventListener('click', toggleFullscreen);
 canvas.addEventListener('dblclick', toggleFullscreen);
-window.addEventListener('keydown', (e) => {
-  if (e.code !== 'KeyF' || e.repeat || e.target.tagName === 'SELECT') return;
-  e.preventDefault();
-  toggleFullscreen();
-});
 
 const workletSource = `
 class Output extends AudioWorkletProcessor {
@@ -623,11 +625,52 @@ async function startAudio() {
 }
 
 const keys = new Set();
-const keyMap = { ArrowUp: 4, ArrowRight: 5, ArrowDown: 6, ArrowLeft: 7, KeyZ: 14, KeyX: 13, KeyA: 15, KeyS: 12,
-                 KeyQ: 10, KeyW: 11, Digit1: 8, Digit2: 9, Enter: 3, Backspace: 0 };
-const stickKeys = new Set(['KeyI', 'KeyJ', 'KeyK', 'KeyL']);
-window.addEventListener('keydown', (e) => { if (e.code in keyMap || stickKeys.has(e.code)) { keys.add(e.code); e.preventDefault(); } });
+const commonKeys = { ArrowUp: 4, ArrowRight: 5, ArrowDown: 6, ArrowLeft: 7, Enter: 3, Backspace: 0 };
+const layouts = {
+  pcsx2: {
+    buttons: { ...commonKeys, KeyI: 12, KeyL: 13, KeyK: 14, KeyJ: 15, KeyQ: 10, KeyE: 11,
+               Digit1: 8, Digit3: 9, Digit2: 1, Digit4: 2 },
+    sticks: ['KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyF', 'KeyH', 'KeyT', 'KeyG'],
+    help: 'WASD: move · TFGH: camera · I/J/K/L: Triangle/Square/Cross/Circle · Q/E: L1/R1 · 1/3: L2/R2 · 2/4: L3/R3',
+  },
+  legacy: {
+    buttons: { ...commonKeys, KeyZ: 14, KeyX: 13, KeyA: 15, KeyS: 12, KeyQ: 10, KeyW: 11, Digit1: 8, Digit2: 9 },
+    sticks: ['KeyJ', 'KeyL', 'KeyI', 'KeyK'],
+    help: 'IJKL: move · Z/X/A/S: Cross/Circle/Square/Triangle · Q/W: L1/R1 · 1/2: L2/R2 · F: fullscreen',
+  },
+};
+const keyboardLayout = document.getElementById('keyboard-layout');
+try {
+  if (localStorage.getItem('ps2web-keyboard-layout') === 'legacy') keyboardLayout.value = 'legacy';
+} catch (e) {}
+function showKeyboardHelp() {
+  document.getElementById('keyboard-help').textContent =
+    layouts[keyboardLayout.value].help + ' · Arrows: D-pad · Enter/Backspace: Start/Select';
+}
+showKeyboardHelp();
+keyboardLayout.addEventListener('change', () => {
+  keys.clear();
+  showKeyboardHelp();
+  try { localStorage.setItem('ps2web-keyboard-layout', keyboardLayout.value); } catch (e) {}
+  keyboardLayout.blur();
+});
+window.addEventListener('blur', () => keys.clear());
+window.addEventListener('keydown', (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey || e.target.closest('select, input, textarea, [contenteditable]')) return;
+  const { buttons, sticks } = layouts[keyboardLayout.value];
+  if (e.code in buttons || sticks.includes(e.code)) {
+    keys.add(e.code);
+    e.preventDefault();
+  } else if (e.code === 'KeyF' && keyboardLayout.value === 'legacy' && !e.repeat) {
+    e.preventDefault();
+    toggleFullscreen();
+  }
+});
 window.addEventListener('keyup', (e) => { keys.delete(e.code); });
+function keyAxis(negative, positive, fallback = 128) {
+  const lo = keys.has(negative), hi = keys.has(positive);
+  return lo === hi ? fallback : lo ? 0 : 255;
+}
 const padButtons = [[0, 14], [1, 13], [2, 15], [3, 12], [4, 10], [5, 11], [6, 8], [7, 9], [8, 0], [9, 3], [10, 1], [11, 2],
                     [12, 4], [13, 6], [14, 7], [15, 5]];
 const axis = (v) => Math.max(0, Math.min(255, Math.round((v + 1) * 127.5)));
@@ -645,12 +688,11 @@ function pollPlayer(port, gamepad, own) {
   let buttons = 0, lx = 128, ly = 128, rx = 128, ry = 128;
   const pressure = new Array(16).fill(255);
   if (own) {
+    const layout = layouts[keyboardLayout.value];
     buttons |= touchPad.buttons;
-    for (const k of keys) if (k in keyMap) buttons |= 1 << keyMap[k];
-    if (keys.has('KeyJ')) lx = 0;
-    if (keys.has('KeyL')) lx = 255;
-    if (keys.has('KeyI')) ly = 0;
-    if (keys.has('KeyK')) ly = 255;
+    for (const k of keys) if (k in layout.buttons) buttons |= 1 << layout.buttons[k];
+    lx = keyAxis(layout.sticks[0], layout.sticks[1]);
+    ly = keyAxis(layout.sticks[2], layout.sticks[3]);
     if (touchPad.stick) {
       lx = axis(touchPad.x);
       ly = axis(touchPad.y);
@@ -670,6 +712,11 @@ function pollPlayer(port, gamepad, own) {
       rx = axis(gamepad.axes[2]);
       ry = axis(gamepad.axes[3]);
     }
+  }
+  if (own) {
+    const { sticks } = layouts[keyboardLayout.value];
+    rx = keyAxis(sticks[4], sticks[5], rx);
+    ry = keyAxis(sticks[6], sticks[7], ry);
   }
   const state = buttons + lx * 65536 + ly * 16777216 + rx * 4294967296 + ry * 1099511627776;
   if (state !== player.pad) {
