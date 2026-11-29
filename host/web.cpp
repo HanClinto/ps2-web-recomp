@@ -22,21 +22,35 @@ void register_generated_vu();
 
 EM_JS_DEPS(ps2web, "$stringToNewUTF8,$UTF8ToString");
 
-EM_JS(void, ps2web_fetch, (const char *url, double offset, int size, void *out, std::atomic<std::uint32_t> *state), {
+EM_JS(void, ps2web_fetch, (const char *url, double offset, int size, double total, void *out, std::atomic<std::uint32_t> *state), {
     const target = UTF8ToString(url);
     const finish = (value) => {
         Atomics.store(HEAP32, state >> 2, value);
         Atomics.notify(HEAP32, state >> 2);
     };
-    fetch(target, {headers: {Range: 'bytes=' + offset + '-' + (offset + size - 1)}})
-        .then((response) => {
-            if (response.status !== 206 && response.status !== 200) throw new Error('status ' + response.status);
-            return response.arrayBuffer().then((buffer) => {
-                let bytes = new Uint8Array(buffer);
-                if (response.status === 200) bytes = bytes.subarray(offset, offset + size);
-                HEAPU8.set(bytes.subarray(0, Math.min(bytes.length, size)), out);
+    const range = offset + '-' + (offset + size - 1);
+    fetch(target, {headers: {Range: 'bytes=' + range}, signal: AbortSignal.timeout(15000)})
+        .then(async (response) => {
+            if (response.status !== 206 || response.headers.get('Content-Range') !== 'bytes ' + range + '/' + total) {
+                if (response.body) await response.body.cancel();
+                throw new Error('expected HTTP 206 for bytes ' + range + ', got ' + response.status + ' (' + response.headers.get('Content-Range') + ')');
+            }
+            const reader = response.body.getReader();
+            let received = 0;
+            try {
+                for (;;) {
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    if (value.length > size - received) throw new Error('disc range response is too long');
+                    HEAPU8.set(value, out + received);
+                    received += value.length;
+                }
+                if (received !== size) throw new Error('disc range response is truncated');
                 finish(3);
-            });
+            } catch (e) {
+                await reader.cancel();
+                throw e;
+            }
         })
         .catch((e) => {
             console.warn('disc read failed', e);
@@ -203,7 +217,7 @@ Slot *want(std::uint64_t index) {
 
 void advance(std::uint64_t index) {
     if (index <= g_last_chunk && g_last_chunk - index <= kReadAhead * 4) return;
-    g_run = index == g_last_chunk + 1 ? g_run + 1 : 0;
+    g_run = index && g_last_chunk == index - 1 ? g_run + 1 : 0;
     g_last_chunk = index;
 }
 
@@ -212,16 +226,18 @@ void read_ahead(std::uint64_t index) {
 }
 
 const Slot *chunk(std::uint64_t index) {
+    constexpr int kMaxAttempts = 4;
     Slot *s = want(index);
     advance(index);
     read_ahead(std::max(index, g_last_chunk));
-    for (int attempt = 0; s && attempt < 4; ++attempt) {
+    for (int attempt = 1; s && attempt <= kMaxAttempts; ++attempt) {
         for (std::uint32_t state = s->state.load(); state != kReady && state != kFailed; state = s->state.load())
             emscripten_futex_wait(&s->state, state, INFINITY);
         if (s->state.load() == kReady) {
             s->used = ++g_use_clock;
             return s;
         }
+        if (attempt == kMaxAttempts) break;
         usleep(100000);
         s->state.store(kWanted, std::memory_order_release);
         ps2::wake_render_thread();
@@ -265,7 +281,8 @@ void service_disc() {
     for (Slot &s : g_slots) {
         std::uint32_t expected = kWanted;
         if (s.state.compare_exchange_strong(expected, kLoading, std::memory_order_acq_rel))
-            ps2web_fetch(g_disc_url, static_cast<double>(s.index * kChunk), static_cast<int>(s.size), s.data, &s.state);
+            ps2web_fetch(g_disc_url, static_cast<double>(s.index * kChunk), static_cast<int>(s.size),
+                         static_cast<double>(g_disc_size), s.data, &s.state);
     }
 }
 
@@ -311,7 +328,13 @@ struct Launch {
 
 void *emulate(void *data) {
     const Launch &launch = *static_cast<const Launch *>(data);
-    if (g_disc_size && !ps2::disc::open("disc", g_disc_size, read_disc, disc_ready)) std::fprintf(stderr, "[web] cannot read the disc image\n");
+    if (g_disc_size && (!chunk(0) || !ps2::disc::open("disc", g_disc_size, read_disc, disc_ready))) {
+        std::fprintf(stderr, "[web] cannot read the disc image\n");
+        MAIN_THREAD_ASYNC_EM_ASM({
+            if (Module.onHalt) Module.onHalt('Cannot read the disc image. Check that the server supports HTTP byte ranges.');
+        });
+        return nullptr;
+    }
     std::uint32_t entry = 0;
     ps2::load_patches("/game/patches.txt");
     if (!ps2::load_elf("/game/core.elf", entry)) {
