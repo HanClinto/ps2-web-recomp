@@ -452,7 +452,7 @@ int main(int argc, char **argv) {
         ps2::g_options.memcard_path = "/memcard/Mcd001.ps2";
         ps2::g_options.on_memcard_saved = [] { MAIN_THREAD_ASYNC_EM_ASM({ if (Module.ps2CardSaved) Module.ps2CardSaved(); }); };
     }
-    ps2::set_audio_sink(push_audio);
+    if (EM_ASM_INT({ return Module.soundEnabled === false ? 0 : 1; })) ps2::set_audio_sink(push_audio);
     register_generated_code();
     register_generated_vu();
 

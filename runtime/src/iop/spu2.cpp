@@ -310,19 +310,17 @@ void tick() {
         voice_energy = music_energy = 0;
         level_samples = 0;
     }
+    const bool output = g_record || static_cast<bool>(g_sink);
+    const auto left0 = master(g_cores[0].mvol[0]), right0 = master(g_cores[0].mvol[1]);
+    const auto left1 = master(g_cores[1].mvol[0]), right1 = master(g_cores[1].mvol[1]);
     for (unsigned n = 0; n < kBatch; ++n) {
-        std::int32_t mix[2] = {};
-        for (int c = 0; c < 2; ++c) {
-            const std::int32_t l = sum[c][n][0] * master(g_cores[c].mvol[0]) >> 15, r = sum[c][n][1] * master(g_cores[c].mvol[1]) >> 15;
-            if (!c) {
-                rings[1][0][n] = clamp16(l);
-                rings[1][1][n] = clamp16(r);
-            }
-            mix[0] += l;
-            mix[1] += r;
+        const auto l = sum[0][n][0] * left0 >> 15, r = sum[0][n][1] * right0 >> 15;
+        rings[1][0][n] = clamp16(l);
+        rings[1][1][n] = clamp16(r);
+        if (output) {
+            out[n * 2] = clamp16(l + (sum[1][n][0] * left1 >> 15));
+            out[n * 2 + 1] = clamp16(r + (sum[1][n][1] * right1 >> 15));
         }
-        out[n * 2] = clamp16(mix[0]);
-        out[n * 2 + 1] = clamp16(mix[1]);
     }
     write_rings(0, rings[0]);
     write_rings(1, rings[1]);

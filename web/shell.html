@@ -137,6 +137,12 @@
     <option value="4:3">4:3</option>
     <option value="16:9">16:9</option>
   </select>
+  <label class="host-only">Sound
+    <select id="sound" title="Off skips browser audio output; changing this during play restarts the game">
+      <option value="on">On</option>
+      <option value="off">Off</option>
+    </select>
+  </label>
   <select id="pad" aria-label="Player 1 gamepad" title="Gamepad for player 1, the next connected one is player 2 (press a button on a pad if it is missing)">
     <option value="">Pad: auto</option>
   </select>
@@ -370,6 +376,25 @@ aspectSelect.addEventListener('change', () => {
   const url = new URL(location.href);
   url.searchParams.delete('aspect');
   location.href = url.href;
+});
+
+const soundSelect = document.getElementById('sound');
+let sound = params.get('sound');
+if (sound !== 'on' && sound !== 'off') {
+  try { sound = localStorage.getItem('ps2web-sound'); } catch (e) {}
+}
+soundSelect.value = sound = sound === 'off' ? 'off' : 'on';
+soundSelect.addEventListener('change', () => {
+  if (Module.running && !confirm('Changing sound restarts the game. Unsaved progress will be lost. Continue?')) {
+    soundSelect.value = sound;
+    return;
+  }
+  sound = soundSelect.value;
+  try { localStorage.setItem('ps2web-sound', sound); } catch (e) {}
+  const url = new URL(location.href);
+  url.searchParams.set('sound', sound);
+  if (Module.running) location.href = url.href;
+  else history.replaceState(null, '', url.href);
 });
 
 // One quick save per player URL, kept in this browser's IndexedDB. The state
@@ -611,7 +636,12 @@ registerProcessor('ps2-output', Output);`;
 let audio = null, node = null;
 async function startAudio() {
   audio = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-  await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSource], { type: 'application/javascript' })));
+  const url = URL.createObjectURL(new Blob([workletSource], { type: 'application/javascript' }));
+  try {
+    await audio.audioWorklet.addModule(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
   node = new AudioWorkletNode(audio, 'ps2-output', {
     outputChannelCount: [2],
     processorOptions: { buffer: Module.HEAPU8.buffer, base: Module._ps2web_audio_ring() },
@@ -817,9 +847,13 @@ inviteButton.addEventListener('click', async () => {
     const r = await fetch('room', { method: 'POST' });
     if (!r.ok) throw new Error('This server cannot make rooms. Serve the page with scripts/serve.py.');
     room = (await r.json()).room;
-    const sound = audio.createMediaStreamDestination();
-    node.connect(sound);
-    hostStream = new MediaStream([streamTrack(), ...sound.stream.getAudioTracks()]);
+    const tracks = [streamTrack()];
+    if (node) {
+      const destination = audio.createMediaStreamDestination();
+      node.connect(destination);
+      tracks.push(...destination.stream.getAudioTracks());
+    }
+    hostStream = new MediaStream(tracks);
     inviteButton.textContent = 'Room ' + room;
     inviteButton.title = 'Copy the invite link again';
     copyInvite();
@@ -1223,11 +1257,24 @@ document.getElementById('start').addEventListener('click', async () => {
   }
   canvas.focus();
   fitCanvas();
-  await startAudio();
+  soundSelect.disabled = true;
+  Module.soundEnabled = sound === 'on';
+  if (Module.soundEnabled) {
+    try {
+      await startAudio();
+    } catch (e) {
+      console.warn('Could not start browser audio', e);
+      Module.soundEnabled = false;
+      if (audio) audio.close().catch((error) => console.warn('Could not close browser audio', error));
+      audio = node = null;
+    }
+  }
   statusEl.textContent = 'Running, ' + Module.gpuInfo;
   Module.running = true;
+  soundSelect.disabled = false;
   setStateBusy(false);
   inviteButton.disabled = !roomsEnabled;
+  if (!Module.soundEnabled && sound === 'on') note('Sound unavailable; playing without audio');
   Module.callMain(Module.arguments);
 });
 
