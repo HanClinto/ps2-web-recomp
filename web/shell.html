@@ -124,7 +124,7 @@
 </div>
 <div id="bar"><span id="status">Loading…</span><span id="stats"></span>
   <button id="report" type="button" hidden title="Copy what the game printed when it stopped, to paste into an issue">Copy report</button>
-  <button id="invite" class="host-only" type="button" disabled title="Make a room and copy a link that lets a friend watch and play as player 2">Invite</button>
+  <button id="invite" class="host-only" type="button" hidden disabled title="Make a room and copy a link that lets a friend watch and play as player 2">Invite</button>
   <button id="menu-toggle" type="button" aria-expanded="false" aria-controls="menu">Menu ▴</button>
   <button id="fullscreen" type="button" title="Fullscreen (double-click the game)">Fullscreen</button></div>
 <div id="menu" hidden>
@@ -269,7 +269,8 @@ document.addEventListener('pointerdown', (e) => {
 });
 const canvas = document.getElementById('canvas');
 const params = new URLSearchParams(location.search);
-const guestRoom = params.get('join');
+const roomsEnabled = @PS2_WEB_ROOM_MODE@;
+const guestRoom = roomsEnabled ? params.get('join') : null;
 if (guestRoom) document.body.classList.add('guest');
 
 function missingFeatures() {
@@ -771,6 +772,7 @@ function gathered(pc) {
 }
 
 const inviteButton = document.getElementById('invite');
+inviteButton.hidden = !roomsEnabled;
 let room = null, hostStream = null, remotePlayer = null, remoteSeen = 0;
 const guestLeaves = new Map();
 function inviteLink() {
@@ -1225,7 +1227,7 @@ document.getElementById('start').addEventListener('click', async () => {
   statusEl.textContent = 'Running, ' + Module.gpuInfo;
   Module.running = true;
   setStateBusy(false);
-  inviteButton.disabled = false;
+  inviteButton.disabled = !roomsEnabled;
   Module.callMain(Module.arguments);
 });
 
