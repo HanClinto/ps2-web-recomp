@@ -140,13 +140,7 @@
   <select id="pad" aria-label="Player 1 gamepad" title="Gamepad for player 1, the next connected one is player 2 (press a button on a pad if it is missing)">
     <option value="">Pad: auto</option>
   </select>
-  <label>Keyboard
-    <select id="keyboard-layout">
-      <option value="pcsx2">PCSX2 (WASD)</option>
-      <option value="legacy">Classic (IJKL)</option>
-    </select>
-  </label>
-  <span id="keyboard-help"></span>
+  <span>Keyboard: WASD: move · TFGH: camera · I/J/K/L: Triangle/Square/Cross/Circle · Q/E: L1/R1 · 1/3: L2/R2 · 2/4: L3/R3 · Arrows: D-pad · Enter/Backspace: Start/Select</span>
   <button id="save-state" class="host-only" type="button" disabled title="Save the game to this device">Save state</button>
   <button id="load-state" class="host-only" type="button" disabled title="Load the quick save from this device">Load state</button>
   <button id="export-state" class="host-only" type="button" title="Download the quick save as a .state file">Export state</button>
@@ -625,45 +619,16 @@ async function startAudio() {
 }
 
 const keys = new Set();
-const commonKeys = { ArrowUp: 4, ArrowRight: 5, ArrowDown: 6, ArrowLeft: 7, Enter: 3, Backspace: 0 };
-const layouts = {
-  pcsx2: {
-    buttons: { ...commonKeys, KeyI: 12, KeyL: 13, KeyK: 14, KeyJ: 15, KeyQ: 10, KeyE: 11,
-               Digit1: 8, Digit3: 9, Digit2: 1, Digit4: 2 },
-    sticks: ['KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyF', 'KeyH', 'KeyT', 'KeyG'],
-    help: 'WASD: move · TFGH: camera · I/J/K/L: Triangle/Square/Cross/Circle · Q/E: L1/R1 · 1/3: L2/R2 · 2/4: L3/R3',
-  },
-  legacy: {
-    buttons: { ...commonKeys, KeyZ: 14, KeyX: 13, KeyA: 15, KeyS: 12, KeyQ: 10, KeyW: 11, Digit1: 8, Digit2: 9 },
-    sticks: ['KeyJ', 'KeyL', 'KeyI', 'KeyK'],
-    help: 'IJKL: move · Z/X/A/S: Cross/Circle/Square/Triangle · Q/W: L1/R1 · 1/2: L2/R2 · F: fullscreen',
-  },
-};
-const keyboardLayout = document.getElementById('keyboard-layout');
-try {
-  if (localStorage.getItem('ps2web-keyboard-layout') === 'legacy') keyboardLayout.value = 'legacy';
-} catch (e) {}
-function showKeyboardHelp() {
-  document.getElementById('keyboard-help').textContent =
-    layouts[keyboardLayout.value].help + ' · Arrows: D-pad · Enter/Backspace: Start/Select';
-}
-showKeyboardHelp();
-keyboardLayout.addEventListener('change', () => {
-  keys.clear();
-  showKeyboardHelp();
-  try { localStorage.setItem('ps2web-keyboard-layout', keyboardLayout.value); } catch (e) {}
-  keyboardLayout.blur();
-});
+const keyMap = { ArrowUp: 4, ArrowRight: 5, ArrowDown: 6, ArrowLeft: 7, Enter: 3, Backspace: 0,
+                 KeyI: 12, KeyL: 13, KeyK: 14, KeyJ: 15, KeyQ: 10, KeyE: 11,
+                 Digit1: 8, Digit3: 9, Digit2: 1, Digit4: 2 };
+const stickKeys = ['KeyA', 'KeyD', 'KeyW', 'KeyS', 'KeyF', 'KeyH', 'KeyT', 'KeyG'];
 window.addEventListener('blur', () => keys.clear());
 window.addEventListener('keydown', (e) => {
   if (e.altKey || e.ctrlKey || e.metaKey || e.target.closest('select, input, textarea, [contenteditable]')) return;
-  const { buttons, sticks } = layouts[keyboardLayout.value];
-  if (e.code in buttons || sticks.includes(e.code)) {
+  if (e.code in keyMap || stickKeys.includes(e.code)) {
     keys.add(e.code);
     e.preventDefault();
-  } else if (e.code === 'KeyF' && keyboardLayout.value === 'legacy' && !e.repeat) {
-    e.preventDefault();
-    toggleFullscreen();
   }
 });
 window.addEventListener('keyup', (e) => { keys.delete(e.code); });
@@ -688,11 +653,10 @@ function pollPlayer(port, gamepad, own) {
   let buttons = 0, lx = 128, ly = 128, rx = 128, ry = 128;
   const pressure = new Array(16).fill(255);
   if (own) {
-    const layout = layouts[keyboardLayout.value];
     buttons |= touchPad.buttons;
-    for (const k of keys) if (k in layout.buttons) buttons |= 1 << layout.buttons[k];
-    lx = keyAxis(layout.sticks[0], layout.sticks[1]);
-    ly = keyAxis(layout.sticks[2], layout.sticks[3]);
+    for (const k of keys) if (k in keyMap) buttons |= 1 << keyMap[k];
+    lx = keyAxis('KeyA', 'KeyD');
+    ly = keyAxis('KeyW', 'KeyS');
     if (touchPad.stick) {
       lx = axis(touchPad.x);
       ly = axis(touchPad.y);
@@ -714,9 +678,8 @@ function pollPlayer(port, gamepad, own) {
     }
   }
   if (own) {
-    const { sticks } = layouts[keyboardLayout.value];
-    rx = keyAxis(sticks[4], sticks[5], rx);
-    ry = keyAxis(sticks[6], sticks[7], ry);
+    rx = keyAxis('KeyF', 'KeyH', rx);
+    ry = keyAxis('KeyT', 'KeyG', ry);
   }
   const state = buttons + lx * 65536 + ly * 16777216 + rx * 4294967296 + ry * 1099511627776;
   if (state !== player.pad) {
