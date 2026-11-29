@@ -157,6 +157,9 @@
   <button id="controls-toggle" type="button" hidden>Hide controls</button>
   <button id="export-card" class="host-only" type="button" title="Download the memory card in slot 1 as a .ps2 file">Export card</button>
   <button id="import-card" class="host-only" type="button" title="Put a .ps2 memory card file in slot 1">Import card</button>
+  <span id="card-status" class="host-only" aria-live="polite" hidden></span>
+  <button id="use-server-card" class="host-only" type="button" hidden>Use server card</button>
+  <button id="keep-local-card" class="host-only" type="button" hidden>Keep this card</button>
   <input id="import-file" type="file" accept=".ps2" hidden>
 </div>
 <button id="exit-fullscreen" type="button">Exit fullscreen</button>
@@ -165,6 +168,156 @@
 <script>
 const statusEl = document.getElementById('status');
 const CARD_DIR = '/memcard', CARD_FILE = '/memcard/Mcd001.ps2', CARD_BYTES = 8650752;
+const CARD_SYNC = @PS2_WEB_CARD_SYNC_MODE@ && !new URLSearchParams(location.search).has('localcard');
+const CARD_API = '/scores/api/saves/gtasa';
+const CARD_REVISION = CARD_DIR + '/revision.json';
+const cardStatus = document.getElementById('card-status');
+const useServerCard = document.getElementById('use-server-card');
+const keepLocalCard = document.getElementById('keep-local-card');
+let cardAccount = null, cardConflict = null, cardSaveChain = Promise.resolve();
+
+function cardMessage(message, conflict = null) {
+  cardStatus.hidden = false;
+  cardStatus.textContent = message;
+  cardConflict = conflict;
+  useServerCard.hidden = keepLocalCard.hidden = !conflict;
+}
+
+function cardRequest(url, options = {}) {
+  return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(10000) });
+}
+
+async function cardMetadata() {
+  const response = await cardRequest(CARD_API);
+  if (!response.ok) throw new Error('Memory card server returned HTTP ' + response.status);
+  const info = await response.json();
+  if (!/^[a-f0-9]{64}$/.test(info.account)) throw new Error('Invalid memory card account');
+  return info;
+}
+
+function syncCardFS(populate) {
+  return new Promise((resolve, reject) => FS.syncfs(populate, err => err ? reject(err) : resolve()));
+}
+
+function readCardFile(path, options) {
+  return FS.analyzePath(path).exists ? FS.readFile(path, options) : null;
+}
+
+function isFormattedCard(data) {
+  return data?.length === CARD_BYTES &&
+    new TextDecoder().decode(data.subarray(0, 28)) === 'Sony PS2 Memory Card Format ';
+}
+
+async function cardHash(data) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function cardRevision() {
+  const revision = readCardFile(CARD_REVISION, { encoding: 'utf8' });
+  return revision ? JSON.parse(revision) : null;
+}
+
+async function saveCardRevision(revision) {
+  FS.writeFile(CARD_REVISION, JSON.stringify(revision));
+  await syncCardFS(false);
+}
+
+async function downloadCard(revision) {
+  if (!Number.isSafeInteger(revision.id) || revision.id <= 0) throw new Error('Invalid memory card revision');
+  const response = await cardRequest(CARD_API + '/' + revision.id + '.sav');
+  if (!response.ok || Number(response.headers.get('Content-Length')) !== CARD_BYTES)
+    throw new Error('Could not download the server memory card');
+  const data = new Uint8Array(await response.arrayBuffer());
+  if (!isFormattedCard(data) || await cardHash(data) !== revision.sha256)
+    throw new Error('The server memory card did not pass verification');
+  FS.writeFile(CARD_FILE, data);
+  await saveCardRevision(revision);
+}
+
+async function uploadCard(base = cardRevision()) {
+  const data = readCardFile(CARD_FILE);
+  if (!isFormattedCard(data) || await cardHash(data) === base?.sha256) return;
+  const body = await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+  const response = await cardRequest(CARD_API, {
+    method: 'PUT', body, headers: {
+      'Content-Type': 'application/gzip', 'X-Card-Account': cardAccount, 'X-Base-Save': String(base?.id ?? 0),
+    },
+  });
+  if (response.status === 409) {
+    cardMessage('Another device saved a newer card. This device’s card is still stored locally.', (await response.json()).latest);
+    return;
+  }
+  if (!response.ok) throw new Error('Could not upload the memory card (HTTP ' + response.status + ')');
+  await saveCardRevision((await response.json()).saved);
+  cardMessage('Memory card synced');
+}
+
+async function prepareMemoryCard() {
+  let info = null;
+  if (CARD_SYNC) {
+    try {
+      info = await cardMetadata();
+      cardAccount = info.account;
+      try { sessionStorage.setItem('ps2web-card-account', cardAccount); } catch (e) {}
+    } catch (error) {
+      console.warn('Memory card sync unavailable', error);
+      cardMessage('Server saves unavailable; using local storage');
+    }
+  }
+  let cached = cardAccount;
+  if (CARD_SYNC && !cached) {
+    try { cached = sessionStorage.getItem('ps2web-card-account'); } catch (e) {}
+  }
+  const path = /^[a-f0-9]{64}$/.test(cached ?? '') ? CARD_DIR + '-' + cached : CARD_DIR;
+  FS.mkdir(path);
+  FS.mount(IDBFS, {}, path);
+  if (path !== CARD_DIR) FS.symlink(path, CARD_DIR);
+  await syncCardFS(true);
+  if (!info) return;
+
+  let restore = null;
+  try { restore = JSON.parse(sessionStorage.getItem('ps2web-card-restore')); } catch (e) {}
+  if (restore?.account === cardAccount) {
+    await downloadCard(restore.revision);
+    sessionStorage.removeItem('ps2web-card-restore');
+    cardMessage('Restored the server memory card');
+    return;
+  }
+
+  const local = readCardFile(CARD_FILE), base = cardRevision(), latest = info.latest;
+  const hash = local ? await cardHash(local) : null;
+  if (latest && hash === latest.sha256) await saveCardRevision(latest);
+  else if (latest && (!local || hash === base?.sha256)) await downloadCard(latest);
+  else if (latest && latest.id !== base?.id) {
+    cardMessage('Server and local cards differ. Your local card has not been overwritten.', latest);
+    return;
+  } else if (local) {
+    await uploadCard(base);
+    if (cardConflict) return;
+  }
+  cardMessage(latest || local ? 'Memory card synced' : 'In-game saves will sync to Herronville');
+}
+
+function cardError(error) {
+  console.warn('Memory card:', error);
+  if (CARD_SYNC) cardMessage('Could not sync memory card: ' + error.message, cardConflict);
+}
+
+useServerCard.addEventListener('click', () => {
+  if (!cardConflict || !confirm('Replace this device’s memory card with the server copy and restart? Export the local card first if you want to keep it.')) return;
+  const revision = cardConflict;
+  cardSaveChain = cardSaveChain.then(async () => {
+    // Apply the replacement on startup, when the emulator cannot flush over it.
+    sessionStorage.setItem('ps2web-card-restore', JSON.stringify({ account: cardAccount, revision }));
+    location.reload();
+  }).catch(cardError);
+});
+keepLocalCard.addEventListener('click', () => {
+  if (!cardConflict || !confirm('Make this device’s memory card the latest server copy? The previous server version will be kept in save history.')) return;
+  const revision = cardConflict;
+  cardSaveChain = cardSaveChain.then(() => uploadCard(revision)).catch(cardError);
+});
 let noteTimer = 0, noteRestore = '';
 function note(text) {
   if (!noteTimer) noteRestore = statusEl.textContent;
@@ -200,19 +353,22 @@ reportButton.addEventListener('click', async () => {
   }
 });
 let cardTimer = 0;
+const cardCallbacks = [];
 function storeCard(then) {
+  if (then) cardCallbacks.push(then);
   clearTimeout(cardTimer);
   cardTimer = setTimeout(() => {
-    try {
-      FS.syncfs(false, (err) => {
-        if (err) console.warn('memory card: could not write browser storage', err);
-        if (then) then();
-      });
-    } catch (e) {
-      if (then) then();
-    }
+    const callbacks = cardCallbacks.splice(0);
+    cardSaveChain = cardSaveChain.then(async () => {
+      await syncCardFS(false);
+      if (callbacks.length) callbacks.forEach(callback => callback());
+      else if (cardAccount && !cardConflict) await uploadCard();
+    }).catch(cardError);
   }, 300);
 }
+window.addEventListener('online', () => {
+  if (cardAccount && !cardConflict) storeCard();
+});
 document.getElementById('export-card').addEventListener('click', () => {
   let data = null;
   try { data = FS.readFile(CARD_FILE); } catch (e) {}
@@ -237,7 +393,7 @@ importInput.addEventListener('change', async () => {
     return;
   }
   const data = new Uint8Array(await file.arrayBuffer());
-  if (new TextDecoder().decode(data.subarray(0, 28)) !== 'Sony PS2 Memory Card Format ') {
+  if (!isFormattedCard(data)) {
     note('That file is not a formatted PS2 memory card');
     return;
   }
@@ -1176,17 +1332,8 @@ var Module = {
   },
   preRun: [() => {
     if (!Module.noCard) {
-      try {
-        FS.mkdir(CARD_DIR);
-        FS.mount(IDBFS, {}, CARD_DIR);
-        Module.addRunDependency('card');
-        FS.syncfs(true, (err) => {
-          if (err) console.warn('memory card: could not read browser storage', err);
-          Module.removeRunDependency('card');
-        });
-      } catch (e) {
-        console.warn('memory card: browser storage is not available', e);
-      }
+      Module.addRunDependency('card');
+      prepareMemoryCard().catch(cardError).finally(() => Module.removeRunDependency('card'));
     }
     for (const [key, value] of params) if (key.startsWith('PS2_')) Module.ENV[key] = value;
     Module.ENV.PS2_SCALE = scale;
