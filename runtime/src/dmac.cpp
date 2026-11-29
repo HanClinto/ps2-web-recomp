@@ -86,8 +86,11 @@ void deliver(int ch, std::uint32_t address, std::uint32_t qwc) {
     case 1: vif::transfer(1, data, qwc); break;
     case 2: gif::transfer(3, data, qwc); break;
     case 9:
-        for (std::uint32_t i = 0; i < qwc; ++i)
-            std::memcpy(g_spr + ((g_ch[9].sadr + i * 16) & (kScratchpadSize - 1)), data + i * 16, 16);
+        for (std::uint32_t i = 0; i < qwc; ++i) {
+            const std::uint32_t at = (g_ch[9].sadr + i * 16) & (kScratchpadSize - 1);
+            std::memcpy(g_spr + at, data + i * 16, 16);
+            watch_span(kScratchpadBase + at, 16, "dma:ram_to_spr");
+        }
         g_ch[9].sadr = (g_ch[9].sadr + qwc * 16) & (kScratchpadSize - 1);
         break;
     default:
@@ -177,6 +180,7 @@ void run_interleave(int ch) {
             watch_span(c.madr, 16, "dma:spr_to_ram");
         } else {
             std::memcpy(spr, source(c.madr), 16);
+            watch_span(kScratchpadBase + (c.sadr & (kScratchpadSize - 1)), 16, "dma:ram_to_spr");
         }
         c.sadr = (c.sadr + 16) & (kScratchpadSize - 1);
         c.madr += 16;
@@ -421,6 +425,12 @@ void stats() {
 }
 
 bool owns(std::uint32_t a) { return (a >= 0x10008000u && a < 0x1000E000u) || (a >= 0x1000E000u && a < 0x1000E070u); }
+
+bool condition() {
+    const std::uint32_t completed = hw::read32(0x1000E010u) & 0x3FFu;
+    const std::uint32_t selected = g_pcr & 0x3FFu;
+    return (completed & selected) == selected;
+}
 
 std::uint32_t read(std::uint32_t a) {
     switch (a) {

@@ -15,6 +15,7 @@ void stats();
 bool owns(std::uint32_t a);
 std::uint32_t read(std::uint32_t a);
 void write(std::uint32_t a, std::uint32_t v);
+bool condition();
 void resume(int ch);
 bool ipu_pull(std::uint8_t *qword);
 bool ipu_push(const std::uint8_t *qword);

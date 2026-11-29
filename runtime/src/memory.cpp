@@ -28,11 +28,13 @@ enum class Region { Ram, Scratchpad, Io, Vu, Rom, None };
 bool g_watch_on = false;
 std::uint32_t g_watch_base = 0, g_watch_end = 0;
 
+std::uint32_t physical(std::uint32_t a);
+
 void init_watch() {
     if (const char *spec = std::getenv("PS2_WATCH")) {
         std::uint32_t base = 0, len = 0;
         if (std::sscanf(spec, "%x,%x", &base, &len) == 2 && len) {
-            g_watch_base = base & (kRamSize - 1);
+            g_watch_base = (base >> 14) == (kScratchpadBase >> 14) ? kScratchpadBase + (base & (kScratchpadSize - 1)) : physical(base) & (kRamSize - 1);
             g_watch_end = g_watch_base + len;
             g_watch_on = true;
             std::fprintf(stderr, "[watch] writes to 0x%08X..0x%08X will print\n", g_watch_base, g_watch_end);
@@ -49,12 +51,15 @@ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
 
 void watch_span(std::uint32_t a, std::uint32_t n, const char *via) {
     if (!g_watch_on) return;
-    const std::uint32_t s = a & (kRamSize - 1), e = s + n;
+    const bool scratchpad = (a >> 14) == (kScratchpadBase >> 14);
+    const std::uint32_t s = scratchpad ? kScratchpadBase + (a & (kScratchpadSize - 1)) : physical(a) & (kRamSize - 1);
+    const std::uint32_t e = s + n;
     if (e <= g_watch_base || s >= g_watch_end) return;
     for (std::uint32_t k = s & ~3u; k < e; k += 4) {
         if (k < g_watch_base || k + 4 > g_watch_end) continue;
         std::uint32_t v;
-        std::memcpy(&v, g_ram + k, 4);
+        const std::uint8_t *source = scratchpad ? g_spr + (k & (kScratchpadSize - 1)) : g_ram + k;
+        std::memcpy(&v, source, 4);
         std::fprintf(stderr, "[watch] span from %08X: word %08X = %08X via %s, pc 0x%08X\n", a, k, v, via, g_cpu.pc);
     }
 }

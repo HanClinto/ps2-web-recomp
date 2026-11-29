@@ -1,4 +1,5 @@
 #include "hw.hpp"
+#include "dmac.hpp"
 #include "ps2/generated.hpp"
 #include "ps2/system.hpp"
 
@@ -58,6 +59,6 @@ bool vu0_busy(Cpu &) { return false; }
 void vu0_wait(Cpu &) {}
 std::uint8_t *vu0_data() { return g_vu0_mem; }
 
-bool cpcond0(Cpu &) { return true; }
+bool cpcond0(Cpu &) { return dmac::condition(); }
 
 }
