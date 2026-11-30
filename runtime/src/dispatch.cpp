@@ -33,8 +33,9 @@ struct Instance {
 
 const ModuleInfo *g_modules = nullptr;
 std::uint32_t g_module_count = 0;
-std::uint32_t g_module_span = 0;
+std::uint32_t g_relocatable_span = 0;
 std::vector<Instance> g_instances;
+std::vector<std::vector<std::uint32_t>> g_window_mismatches;
 constexpr std::size_t kMaxInstances = 64;
 
 // a check at an offset with bit 0 set is of a template word the code reads at run time
@@ -75,23 +76,33 @@ std::uint32_t first_check(const ModuleInfo &m, std::uint32_t offset) {
 
 const UnitInfo *module_unit(const ModuleInfo &m, std::uint32_t offset);
 
-// the checks of the unit holding offset, and the word a delay slot may read past it
+// the checks of the unit, and the word a delay slot may read past it
+void unit_checks(const ModuleInfo &m, const UnitInfo &u, std::uint32_t &from, std::uint32_t &to) {
+    from = static_cast<std::int32_t>(u.base) < 0 ? 0u : first_check(m, u.base);
+    to = first_check(m, u.base + u.size + 4u);
+}
+
 void unit_checks(const ModuleInfo &m, std::uint32_t offset, std::uint32_t &from, std::uint32_t &to) {
     const UnitInfo *u = module_unit(m, offset);
-    if (!u) {
-        from = to = 0;
-        return;
-    }
-    from = static_cast<std::int32_t>(u->base) < 0 ? 0u : first_check(m, u->base);
-    to = first_check(m, u->base + u->size + 4u);
+    if (u) unit_checks(m, *u, from, to);
+    else from = to = 0;
 }
 
 bool unit_in_place(const ModuleInfo &m, std::uint32_t pc) {
+    const UnitInfo *u = module_unit(m, pc - m.fixed_base);
+    if (!u) return false;
+    auto &mismatch = g_window_mismatches[&m - g_modules][u - m.units];
+    // Recheck the failing word in live RAM. A rewritten window can match again.
+    if (mismatch != m.check_count && !check_ok(m.fixed_base, m.checks[2 * mismatch], m.checks[2 * mismatch + 1])) return false;
     std::uint32_t from, to;
-    unit_checks(m, pc - m.fixed_base, from, to);
+    unit_checks(m, *u, from, to);
     if (from == to) return false;
-    for (std::uint32_t k = from; k < to; ++k)
-        if (!check_ok(m.fixed_base, m.checks[2 * k], m.checks[2 * k + 1])) return false;
+    for (std::uint32_t k = from; k < to; ++k) {
+        if (check_ok(m.fixed_base, m.checks[2 * k], m.checks[2 * k + 1])) continue;
+        mismatch = k;
+        return false;
+    }
+    mismatch = m.check_count;
     return true;
 }
 
@@ -287,10 +298,11 @@ const Instance *instance_for(std::uint32_t pc) {
             return &g_instances.back();
         }
     }
-    for (std::uint32_t at = pc & ~15u; pc - at < g_module_span; at -= 16) {
+    for (std::uint32_t at = pc & ~15u; pc - at < g_relocatable_span; at -= 16) {
         if (ld32(at) == kModuleMagic || ld32(at) == kXffMagic) {
             for (std::uint32_t k = 0; k < g_module_count; ++k)
-                if (!(g_modules[k].flags & kModuleTemplate) && pc - at < g_modules[k].size && loaded_at(g_modules[k], at)) {
+                if (!g_modules[k].fixed_base && !(g_modules[k].flags & kModuleTemplate) &&
+                    pc - at < g_modules[k].size && loaded_at(g_modules[k], at)) {
                     g_instances.push_back(make_instance(at, &g_modules[k]));
                     return &g_instances.back();
                 }
@@ -313,6 +325,11 @@ const UnitInfo *unit_for(std::uint32_t pc) {
     return g_index[slot];
 }
 
+bool has_module_entry(const ModuleInfo &m, std::uint32_t offset) {
+    const UnitInfo *u = module_unit(m, offset);
+    return u && u->entries[(offset - u->base) >> 2];
+}
+
 // Several images of a window may hold the code at the pc, and only some of
 // them may have been translated with this pc as an entry: any of those will
 // do, since every code word of its unit matches.
@@ -320,8 +337,7 @@ const Instance *instance_with_entry(std::uint32_t pc) {
     for (std::uint32_t k = 0; k < g_module_count; ++k) {
         const ModuleInfo &m = g_modules[k];
         if (!m.fixed_base || pc - m.fixed_base >= m.size) continue;
-        const UnitInfo *mu = module_unit(m, pc - m.fixed_base);
-        if (!mu || !mu->entries[(pc - m.fixed_base - mu->base) >> 2] || !unit_in_place(m, pc)) continue;
+        if (!has_module_entry(m, pc - m.fixed_base) || !unit_in_place(m, pc)) continue;
         g_instances.insert(g_instances.begin(), make_instance(m.fixed_base, &m));
         return &g_instances.front();
     }
@@ -368,8 +384,14 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_modules = modules;
     g_module_count = count;
     g_instances.clear();
-    for (std::uint32_t k = 0; k < count; ++k)
-        if (!(modules[k].flags & kModuleTemplate)) g_module_span = std::max(g_module_span, modules[k].size);
+    g_relocatable_span = 0;
+    g_window_mismatches.clear();
+    g_window_mismatches.resize(count);
+    for (std::uint32_t k = 0; k < count; ++k) {
+        const ModuleInfo &m = modules[k];
+        if (m.fixed_base) g_window_mismatches[k].assign(m.count, m.check_count);
+        else if (!(m.flags & kModuleTemplate)) g_relocatable_span = std::max(g_relocatable_span, m.size);
+    }
 }
 
 void register_templates(const TemplatePiece *pieces, std::uint32_t count, std::uint32_t area_begin, std::uint32_t area_end) {
@@ -421,6 +443,15 @@ const InterpRange g_forced;
 bool translated(std::uint32_t pc) {
     if (g_forced.has(pc)) return false;
     if (const UnitInfo *u = unit_for(pc); u && u->entries[(pc - u->base) >> 2]) return true;
+    if (!g_relocatable_span && !in_template_area(pc)) {
+        // A fixed window without a compiled entry cannot take over from the interpreter.
+        bool candidate = false;
+        for (std::uint32_t k = 0; k < g_module_count && !candidate; ++k) {
+            const ModuleInfo &m = g_modules[k];
+            candidate = m.fixed_base && pc - m.fixed_base < m.size && has_module_entry(m, pc - m.fixed_base);
+        }
+        if (!candidate) return false;
+    }
     if (const Instance *m = proven_instance_for(pc)) {
         const UnitInfo *mu = module_unit(*m->module, pc - m->base);
         if (mu && mu->entries[(pc - m->base - mu->base) >> 2]) return true;
