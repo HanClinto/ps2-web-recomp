@@ -8,7 +8,7 @@
   :root { color-scheme: dark; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0b0d; color: #d8d8dc; font: 13px system-ui, sans-serif; }
   body { display: flex; flex-direction: column; }
-  #stage { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }
+  #stage { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; position: relative; }
   canvas { width: 100%; height: 100%; display: block; background: #000; }
   #remote { display: none; width: 100%; height: 100%; background: #000; object-fit: fill; }
   body.guest #remote { display: block; }
@@ -27,6 +27,10 @@
   body.touch #menu button, body.touch #menu select { padding: 8px 12px; font-size: 14px; }
   #overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.6); padding: 16px; }
   #panel { display: flex; flex-direction: column; align-items: center; gap: 14px; max-width: 520px; text-align: center; }
+  #startup-progress, #disc-progress { text-align: center; }
+  #startup-progress progress, #disc-progress progress { display: block; width: 100%; }
+  #disc-progress { position: absolute; top: max(8px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    padding: 6px 12px; border-radius: 6px; background: #141418; white-space: nowrap; pointer-events: none; }
   #help { margin: 0; line-height: 1.5; color: #e8c37a; }
   .controls { display: none; }
   body.touch { overscroll-behavior: none; touch-action: none; -webkit-user-select: none; user-select: none; }
@@ -98,7 +102,10 @@
 </style>
 </head>
 <body>
-<div id="stage"><canvas id="canvas" tabindex="0"></canvas><video id="remote" playsinline></video></div>
+<div id="stage"><canvas id="canvas" tabindex="0"></canvas><video id="remote" playsinline></video>
+  <div id="disc-progress" hidden><span>Streaming disc</span> <span id="disc-bytes"></span>
+    <progress aria-label="Streaming game disc"></progress></div>
+</div>
 <div id="touch" class="controls" aria-hidden="true">
   <div class="cluster left">
     <div class="shoulders"><div class="ctl shoulder" data-btn="256">L2</div><div class="ctl shoulder" data-btn="1024">L1</div></div>
@@ -165,10 +172,34 @@
   <input id="import-file" type="file" accept=".ps2" hidden>
 </div>
 <button id="exit-fullscreen" type="button">Exit fullscreen</button>
-<div id="overlay"><div id="panel"><p id="help" hidden></p><button id="start" disabled>Loading…</button></div></div>
+<div id="overlay"><div id="panel"><p id="help" hidden></p>
+  <div id="startup-progress"><span id="startup-label">Preparing player…</span>
+    <progress aria-labelledby="startup-label"></progress></div>
+  <button id="start" disabled>Loading…</button></div></div>
 <template id="engine">{{{ SCRIPT }}}</template>
 <script>
 const statusEl = document.getElementById('status');
+const startupProgress = document.getElementById('startup-progress');
+const startupLabel = document.getElementById('startup-label');
+const discProgress = document.getElementById('disc-progress');
+const discBytes = document.getElementById('disc-bytes');
+let discTransfers = 0, discRead = 0, discProgressTimer = 0;
+
+function refreshDiscProgress() {
+  discProgressTimer = 0;
+  discProgress.hidden = !discTransfers;
+  if (!discTransfers) return;
+  discBytes.textContent = '· ' + (discRead / 1048576).toFixed(1) + ' MiB read';
+  discProgressTimer = setTimeout(refreshDiscProgress, 350);
+}
+
+function startupFailed(reason) {
+  startupProgress.hidden = true;
+  const help = document.getElementById('help');
+  help.textContent = 'Could not load the player: ' + reason;
+  help.hidden = false;
+}
+
 const CARD_DIR = '/memcard', CARD_FILE = '/memcard/Mcd001.ps2', CARD_BYTES = 8650752;
 const CARD_SYNC = @PS2_WEB_CARD_SYNC_MODE@ && !new URLSearchParams(location.search).has('localcard');
 const CARD_API = '/scores/api/saves/gtasa';
@@ -1355,6 +1386,8 @@ var Module = {
   noCard: params.has('nocard'),
   presentCopy: params.has('copy'),
   onHalt: (reason) => {
+    clearTimeout(discProgressTimer);
+    discProgress.hidden = true;
     sharingPlay = false;
     sendPlayPresence();
     if (statePending) {
@@ -1383,12 +1416,23 @@ var Module = {
   },
   print: (text) => { keepLog(text); console.log(text); },
   printErr: (text) => { keepLog(text); console.log(text); },
+  onAbort: (reason) => { if (!Module.running && !missing.length) startupFailed(reason); },
+  onDiscTransfer: (delta, bytes) => {
+    if (haltReason) return;
+    discTransfers += delta;
+    discRead += bytes;
+    if (!discProgressTimer && discTransfers) discProgressTimer = setTimeout(refreshDiscProgress, 350);
+  },
   setStatus: (text) => {
-    if (!text || Module.gpuInfo) return;
+    if (!text || Module.gpuInfo || missing.length) return;
     const progress = text.match(/^Downloading data\.\.\. \((\d+)\/\d+\)/);
-    statusEl.textContent = progress ? 'Downloading game data, ' + (Number(progress[1]) / 1048576).toFixed(1) + ' MB unpacked' : text;
+    // The package loader counts decoded bytes against a Content-Length that may be compressed.
+    const label = progress ? 'Downloading game data · ' + Math.floor(Number(progress[1]) / 1048576) + ' MiB decoded'
+      : text === 'Downloading data...' ? 'Downloading game data…' : 'Preparing player…';
+    if (startupLabel.textContent !== label) startupLabel.textContent = label;
   },
   onRuntimeInitialized: () => {
+    startupProgress.hidden = true;
     const start = document.getElementById('start');
     if (missing.length) return;
     start.disabled = false;
@@ -1410,6 +1454,7 @@ var Module = {
         help.textContent = Module.gpuHelp;
         help.hidden = false;
       }
+      startupLabel.textContent = 'Preparing player…';
       statusEl.textContent = (Module.discSize ? 'Disc ' + (Module.discSize / 1073741824).toFixed(2) + ' GB' : 'No disc image at ' + Module.discUrl) + ', ' + gpu;
       Module.removeRunDependency('disc');
     });
@@ -1447,6 +1492,7 @@ var Module = {
 
 updateControls();
 if (missing.length) {
+  startupProgress.hidden = true;
   const help = document.getElementById('help');
   help.textContent = 'This browser cannot run the game yet. It lacks ' + missing.join(', ') + '. A current Chrome or Edge has everything it needs.';
   help.hidden = false;
@@ -1454,6 +1500,7 @@ if (missing.length) {
 }
 
 if (guestRoom) {
+  startupProgress.hidden = true;
   const start = document.getElementById('start');
   start.disabled = false;
   start.textContent = 'Join room ' + guestRoom;
@@ -1495,6 +1542,7 @@ if (!guestRoom) {
   const engine = document.createElement('script');
   engine.src = document.getElementById('engine').content.querySelector('script').getAttribute('src');
   engine.async = true;
+  engine.addEventListener('error', () => { if (!missing.length) startupFailed('the player script could not be downloaded'); });
   document.body.appendChild(engine);
 }
 </script>

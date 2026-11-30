@@ -29,6 +29,8 @@ EM_JS(void, ps2web_fetch, (const char *url, double offset, int size, double tota
         Atomics.notify(HEAP32, state >> 2);
     };
     const range = offset + '-' + (offset + size - 1);
+    let delivered = 0;
+    Module.onDiscTransfer?.(1, 0);
     fetch(target, {headers: {Range: 'bytes=' + range}, signal: AbortSignal.timeout(15000)})
         .then(async (response) => {
             if (response.status !== 206 || response.headers.get('Content-Range') !== 'bytes ' + range + '/' + total) {
@@ -46,6 +48,7 @@ EM_JS(void, ps2web_fetch, (const char *url, double offset, int size, double tota
                     received += value.length;
                 }
                 if (received !== size) throw new Error('disc range response is truncated');
+                delivered = received;
                 finish(3);
             } catch (e) {
                 await reader.cancel();
@@ -55,7 +58,8 @@ EM_JS(void, ps2web_fetch, (const char *url, double offset, int size, double tota
         .catch((e) => {
             console.warn('disc read failed', e);
             finish(4);
-        });
+        })
+        .finally(() => Module.onDiscTransfer?.(-1, delivered));
 });
 
 EM_JS(int, ps2web_save_program, (const char *name, const std::uint8_t *code, int size), {
