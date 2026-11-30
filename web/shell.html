@@ -158,6 +158,8 @@
   <button id="export-card" class="host-only" type="button" title="Download the memory card in slot 1 as a .ps2 file">Export card</button>
   <button id="import-card" class="host-only" type="button" title="Put a .ps2 memory card file in slot 1">Import card</button>
   <span id="card-status" class="host-only" aria-live="polite" hidden></span>
+  <span id="card-achievements" class="host-only" hidden></span>
+  <span id="family-playing" class="host-only" aria-live="polite" hidden></span>
   <button id="use-server-card" class="host-only" type="button" hidden>Use server card</button>
   <button id="keep-local-card" class="host-only" type="button" hidden>Keep this card</button>
   <input id="import-file" type="file" accept=".ps2" hidden>
@@ -172,9 +174,63 @@ const CARD_SYNC = @PS2_WEB_CARD_SYNC_MODE@ && !new URLSearchParams(location.sear
 const CARD_API = '/scores/api/saves/gtasa';
 const CARD_REVISION = CARD_DIR + '/revision.json';
 const cardStatus = document.getElementById('card-status');
+const cardAchievements = document.getElementById('card-achievements');
+const familyPlaying = document.getElementById('family-playing');
 const useServerCard = document.getElementById('use-server-card');
 const keepLocalCard = document.getElementById('keep-local-card');
 let cardAccount = null, cardConflict = null, cardSaveChain = Promise.resolve();
+
+function showCardAchievements(names) {
+  if (!names.length) return;
+  const earned = new Set((cardAchievements.dataset.earned || '').split('\n').filter(Boolean));
+  names.forEach(name => earned.add(name));
+  cardAchievements.dataset.earned = [...earned].join('\n');
+  cardAchievements.textContent = 'Achievements: ' + [...earned].join(', ');
+  cardAchievements.hidden = false;
+}
+
+let familySocket = null, familyReconnect = 0, sharingPlay = false;
+let familyRoster = null;
+function sendPlayPresence() {
+  if (familySocket?.readyState === WebSocket.OPEN) familySocket.send(sharingPlay ? 'playing' : 'stopped');
+}
+
+function connectPlayPresence() {
+  if (!CARD_SYNC || familySocket) return;
+  const url = new URL('/live/gtasa', location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = familySocket = new WebSocket(url);
+  socket.addEventListener('open', sendPlayPresence);
+  socket.addEventListener('message', ({ data }) => {
+    let update;
+    try { update = JSON.parse(data); } catch (error) {
+      console.warn('San Andreas presence response:', error);
+      return;
+    }
+    if (update.t !== 'online' || !Array.isArray(update.players)) return;
+    const roster = new Map(update.players.map(player => [player.user, player.name]));
+    const joined = familyRoster && [...roster].filter(([user]) => !familyRoster.has(user)).map(([, name]) => name);
+    if (joined?.length && statusEl.textContent.startsWith('Running')) note(joined.join(', ') + ' started San Andreas');
+    familyRoster = roster;
+    familyPlaying.hidden = false;
+    familyPlaying.textContent = roster.size ? 'Also playing: ' + [...roster.values()].join(', ') : 'No one else is playing';
+  });
+  socket.addEventListener('close', () => {
+    if (familySocket !== socket) return;
+    familySocket = null;
+    familyRoster = null;
+    familyPlaying.textContent = 'Family activity disconnected';
+    familyReconnect = setTimeout(connectPlayPresence, 5000);
+  });
+}
+
+window.addEventListener('pageshow', connectPlayPresence);
+window.addEventListener('pagehide', () => {
+  clearTimeout(familyReconnect);
+  const socket = familySocket;
+  familySocket = null;
+  socket?.close();
+});
 
 function cardMessage(message, conflict = null) {
   cardStatus.hidden = false;
@@ -249,7 +305,12 @@ async function uploadCard(base = cardRevision()) {
     return;
   }
   if (!response.ok) throw new Error('Could not upload the memory card (HTTP ' + response.status + ')');
-  await saveCardRevision((await response.json()).saved);
+  const { saved, unlocked } = await response.json();
+  await saveCardRevision(saved);
+  if (Array.isArray(unlocked) && unlocked.length) {
+    showCardAchievements(unlocked);
+    note('Achievement unlocked: ' + unlocked.join(', '));
+  }
   cardMessage('Memory card synced');
 }
 
@@ -258,6 +319,7 @@ async function prepareMemoryCard() {
   if (CARD_SYNC) {
     try {
       info = await cardMetadata();
+      if (Array.isArray(info.achievements)) showCardAchievements(info.achievements.map(item => item.name));
       cardAccount = info.account;
       try { sessionStorage.setItem('ps2web-card-account', cardAccount); } catch (e) {}
     } catch (error) {
@@ -1293,6 +1355,8 @@ var Module = {
   noCard: params.has('nocard'),
   presentCopy: params.has('copy'),
   onHalt: (reason) => {
+    sharingPlay = false;
+    sendPlayPresence();
     if (statePending) {
       statePending.reject(new Error('The game stopped before the operation completed.'));
       statePending = null;
@@ -1418,6 +1482,8 @@ document.getElementById('start').addEventListener('click', async () => {
   }
   statusEl.textContent = 'Running, ' + Module.gpuInfo;
   Module.running = true;
+  sharingPlay = true;
+  sendPlayPresence();
   soundSelect.disabled = false;
   setStateBusy(false);
   inviteButton.disabled = !roomsEnabled;
